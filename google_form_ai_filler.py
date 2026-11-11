@@ -193,7 +193,7 @@ def _call_llm(questions: list) -> dict:
         "- Do NOT invent, paraphrase, or select a similar-but-different option.\n"
         "- For multiple-choice questions, return a JSON array of exact option strings.\n"
         "- For single-choice questions, return exactly one exact option string.\n"
-        "- For text questions, write a natural realistic answer.\n\n"
+        "- For text questions, write a natural human-like realistic and short answer.\n\n"
         + "\n".join(q_lines)
     )
 
