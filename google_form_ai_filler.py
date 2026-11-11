@@ -12,7 +12,7 @@ from selenium.webdriver.support import expected_conditions as EC
 GOOGLE_FORM_URL = "https://docs.google.com/forms/d/e/1FAIpQLSdaeBpNmqIRgATJ-q1uSWr4vZqB3zHehXfsO2A6Gg-CvIweNw/viewform"
 LLM_API_URL = "http://localhost:1234/v1/chat/completions"
 LLM_MODEL = "qwen3-4b-instruct-q4_K_M"
-
+COUNT_BOTS = 1
 
 def debug_question(driver, index):
     result = driver.execute_script("""
@@ -125,43 +125,43 @@ def _validate_llm_answers(questions: list, answers: dict):
 
 
 def _extract_questions_js(driver) -> list:
-    js = """
+    js = r"""
     return (() => {
         const results = [];
         const blocks = document.querySelectorAll('div[jsmodel="CP1oW"]');
 
         for (const block of blocks) {
-            const raw = block.getAttribute('data-params');
-            if (!raw) continue;
-
-            const qMatch = raw.match(/^\\%@\\.\\[\\d+,"([^"]*)"/);
-            if (!qMatch) continue;
-            const question = qMatch[1].trim();
+            const heading = block.querySelector('[role="heading"]');
+            if (!heading) continue;
+            const question = heading.textContent.trim();
             if (!question) continue;
 
-            const tMatch = raw.match(/^\\%@\\.\\[\\d+,"[^"]*",null,(\\d+)/);
-            if (!tMatch) continue;
-            const typeNum = parseInt(tMatch[1]);
+            const radios = [...block.querySelectorAll('[role="radio"]')];
+            const checkboxes = [...block.querySelectorAll('[role="checkbox"]')];
+            const select = block.querySelector('select');
+            const textarea = block.querySelector('textarea');
+            const textInput = block.querySelector('input[type="text"]');
 
-            const options = [];
-            const optRegex = /"([^"]*)",null,null,null,false/g;
-            let m;
-            while ((m = optRegex.exec(raw)) !== null) {
-                options.push(m[1]);
+            let type, options = [];
+
+            if (select) {
+                type = 'dropdown';
+                options = [...select.options].map(o => o.textContent.trim());
+            } else if (checkboxes.length > 0) {
+                type = 'multiple_choice';
+                options = checkboxes.map(c => c.getAttribute('aria-label') || c.textContent.trim());
+            } else if (radios.length > 0) {
+                type = radios.length >= 4 ? 'linear_scale' : 'choice';
+                options = radios.map(r => r.getAttribute('aria-label') || r.textContent.trim());
+            } else if (textarea) {
+                type = 'paragraph';
+            } else if (textInput) {
+                type = 'short_answer';
+            } else {
+                continue;
             }
 
-            const roleRadios = block.querySelectorAll('[role="radio"]').length;
-            let type;
-            switch (typeNum) {
-                case 1:  type = 'paragraph'; break;
-                case 2:  type = 'choice'; break;
-                case 3:  type = 'multiple_choice'; break;
-                case 4:  type = 'dropdown'; break;
-                case 5:  type = (roleRadios > 1) ? 'linear_scale' : 'short_answer'; break;
-                default: type = 'unknown';
-            }
-
-            results.push({question: question, type: type, options: options});
+            results.push({ question, type, options });
         }
         return results;
     })();
@@ -216,7 +216,7 @@ def _call_llm(questions: list) -> dict:
     payload = {
         "model": LLM_MODEL,
         "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0,
+        "temperature": 1,
         "max_tokens": 1000,
         "response_format": {
             "type": "json_schema",
@@ -275,7 +275,7 @@ def _call_llm(questions: list) -> dict:
 
 
 def _fill_all_js(driver, questions: list, answers: dict) -> list:
-    js = """
+    js = r"""
     return (() => {
         const questions = arguments[0];
         const answers = arguments[1];
@@ -521,8 +521,9 @@ def fill_google_form_with_llm(url: str) -> dict:
     try:
         driver.get(url)
         time.sleep(3)
-        WebDriverWait(driver, 15).until(
-            EC.presence_of_element_located((By.CSS_SELECTOR, "div[jsmodel='CP1oW']"))
+
+        WebDriverWait(driver, 10).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, "[role='radio'], input[type='text'], textarea"))
         )
         time.sleep(1)
 
@@ -592,4 +593,7 @@ def fill_google_form_with_llm(url: str) -> dict:
 
 
 if __name__ == "__main__":
-    result = fill_google_form_with_llm(GOOGLE_FORM_URL)
+    for i in range(COUNT_BOTS):
+        result = fill_google_form_with_llm(GOOGLE_FORM_URL)
+        if not result:
+            break
