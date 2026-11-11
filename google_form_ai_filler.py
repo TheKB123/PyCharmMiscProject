@@ -1,6 +1,9 @@
-import requests
 import json
+import re
 import time
+import unicodedata
+
+import requests
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
@@ -9,6 +12,7 @@ from selenium.webdriver.support import expected_conditions as EC
 GOOGLE_FORM_URL = "https://docs.google.com/forms/d/e/1FAIpQLSdaeBpNmqIRgATJ-q1uSWr4vZqB3zHehXfsO2A6Gg-CvIweNw/viewform"
 LLM_API_URL = "http://localhost:1234/v1/chat/completions"
 LLM_MODEL = "qwen3-4b-instruct-q4_K_M"
+
 
 def debug_question(driver, index):
     result = driver.execute_script("""
@@ -38,6 +42,88 @@ def debug_question(driver, index):
 
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
+
+def _normalize_text(value) -> str:
+    if value is None:
+        return ""
+    text = unicodedata.normalize("NFD", str(value))
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def _parse_multiple_choice_answer(value):
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [str(v).strip() for v in value if str(v).strip()]
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        if text.startswith("[") and text.endswith("]"):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, list):
+                    return [str(v).strip() for v in parsed if str(v).strip()]
+            except json.JSONDecodeError:
+                pass
+        return [part.strip() for part in text.split(",") if part.strip()]
+    return [str(value).strip()]
+
+
+def _validate_llm_answers(questions: list, answers: dict):
+    for q in questions:
+        key = q["question"]
+        if key not in answers:
+            raise ValueError(f"Missing answer for question: {key}")
+
+        answer = answers[key]
+        options = q.get("options", [])
+        normalized_options = {_normalize_text(opt): opt for opt in options}
+
+        if q["type"] in ("choice", "dropdown"):
+            if not isinstance(answer, str):
+                raise ValueError(f"Expected string for {key}, got {type(answer).__name__}")
+            if _normalize_text(answer) not in normalized_options:
+                raise ValueError(
+                    f"Invalid choice answer for '{key}': {answer!r}. Allowed: {options}"
+                )
+
+        elif q["type"] == "linear_scale":
+            if not isinstance(answer, str):
+                raise ValueError(f"Expected string for {key}, got {type(answer).__name__}")
+            text = _normalize_text(answer)
+            if text in normalized_options:
+                continue
+            # allow numeric answers like "5" or "scale 5"
+            digits = re.findall(r"\d+", answer)
+            if digits:
+                candidate = digits[0]
+                if any(_normalize_text(opt) == candidate or _normalize_text(opt) == f"{candidate}" for opt in options):
+                    continue
+            raise ValueError(
+                f"Invalid linear scale answer for '{key}': {answer!r}. Allowed: {options}"
+            )
+
+        elif q["type"] == "multiple_choice":
+            values = _parse_multiple_choice_answer(answer)
+            if not values:
+                raise ValueError(f"Empty multiple choice answer for '{key}'")
+            normalized_values = {_normalize_text(v) for v in values}
+            valid = set(_normalize_text(opt) for opt in options)
+            if not normalized_values.issubset(valid):
+                bad = sorted(normalized_values - valid)
+                raise ValueError(
+                    f"Invalid multiple choice answer for '{key}': {bad}. Allowed: {options}"
+                )
+
+        elif q["type"] in ("paragraph", "short_answer"):
+            if answer is None:
+                raise ValueError(f"Missing short text answer for '{key}'")
+
+    return answers
+
+
 def _extract_questions_js(driver) -> list:
     js = """
     return (() => {
@@ -48,12 +134,12 @@ def _extract_questions_js(driver) -> list:
             const raw = block.getAttribute('data-params');
             if (!raw) continue;
 
-            const qMatch = raw.match(/^\\%\\.@\\.\\[\\d+,"([^"]*)"/);
+            const qMatch = raw.match(/^\\%@\\.\\[\\d+,"([^"]*)"/);
             if (!qMatch) continue;
             const question = qMatch[1].trim();
             if (!question) continue;
 
-            const tMatch = raw.match(/^\\%\\.@\\.\\[\\d+,"[^"]*",null,(\\d+)/);
+            const tMatch = raw.match(/^\\%@\\.\\[\\d+,"[^"]*",null,(\\d+)/);
             if (!tMatch) continue;
             const typeNum = parseInt(tMatch[1]);
 
@@ -83,7 +169,8 @@ def _extract_questions_js(driver) -> list:
     return driver.execute_script(js)
 
 
-# ─── LLM ───────────────────────────────────────────────────────────────────────
+# ─── LLM ────────────────────────────────────────────────────────────────
+
 
 def _call_llm(questions: list) -> dict:
     q_lines = []
@@ -92,7 +179,7 @@ def _call_llm(questions: list) -> dict:
         if q.get("options") and q["type"] in ("choice", "linear_scale", "dropdown"):
             line += f"\n   MUST choose EXACTLY one from: {json.dumps(q['options'], ensure_ascii=False)}"
         elif q.get("options") and q["type"] == "multiple_choice":
-            line += f"\n   Choose one or more from: {json.dumps(q['options'], ensure_ascii=False)} (comma-separated)"
+            line += f"\n   Choose one or more from: {json.dumps(q['options'], ensure_ascii=False)} (as a JSON array of exact option strings)"
         elif q["type"] == "paragraph":
             line += "\n   Write a short 1-2 sentence realistic answer."
         elif q["type"] == "short_answer":
@@ -100,17 +187,29 @@ def _call_llm(questions: list) -> dict:
         q_lines.append(line)
 
     prompt = (
-        "Fill this Google Form. Respond ONLY as JSON: {\"question text\": \"answer\"}\n"
+        "Fill this Google Form. Respond ONLY as JSON, keyed by the exact question text.\n"
         "Rules:\n"
-        "- If 'MUST choose from' is listed, pick exactly one. Do NOT invent.\n"
-        "- If no options listed, write a natural realistic answer.\n\n"
+        "- If an option list is provided, use only exact values from that list.\n"
+        "- Do NOT invent, paraphrase, or select a similar-but-different option.\n"
+        "- For multiple-choice questions, return a JSON array of exact option strings.\n"
+        "- For single-choice questions, return exactly one exact option string.\n"
+        "- For text questions, write a natural realistic answer.\n\n"
         + "\n".join(q_lines)
     )
 
     properties = {}
     for q in questions:
         if q.get("options") and q["type"] in ("choice", "linear_scale", "dropdown"):
-            properties[q["question"]] = {"type": "string", "enum": q["options"]}
+            properties[q["question"]] = {
+                "type": "string",
+                "enum": q["options"]
+            }
+        elif q.get("options") and q["type"] == "multiple_choice":
+            properties[q["question"]] = {
+                "type": "array",
+                "items": {"type": "string", "enum": q["options"]},
+                "uniqueItems": True
+            }
         else:
             properties[q["question"]] = {"type": "string"}
 
@@ -139,15 +238,41 @@ def _call_llm(questions: list) -> dict:
         print("LLM ERROR:", resp.status_code, resp.text)
         raise RuntimeError(f"LLM failed: {resp.text}")
 
-    text = resp.json()["choices"][0]["message"]["content"].strip()
+    data = resp.json()
+    if "choices" not in data or not data["choices"]:
+        raise RuntimeError(f"LLM response missing choices: {data}")
+
+    text = data["choices"][0]["message"]["content"].strip()
     if "```" in text:
         text = text.split("```")[1]
         if text.startswith("json"):
             text = text[4:]
-    return json.loads(text)
+
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"LLM returned invalid JSON: {text}") from exc
+
+    if not isinstance(obj, dict):
+        raise RuntimeError(f"LLM response was not a JSON object: {obj!r}")
+
+    # normalize multiple-choice strings into lists if needed
+    normalized = {}
+    for q in questions:
+        key = q["question"]
+        value = obj.get(key)
+        if value is None:
+            continue
+        if q["type"] == "multiple_choice" and isinstance(value, str):
+            value = _parse_multiple_choice_answer(value)
+        normalized[key] = value
+
+    _validate_llm_answers(questions, normalized)
+    return normalized
 
 
-# ─── FILL (non-dropdown) ───────────────────────────────────────────────────────
+# ─── FILL (non-dropdown) ────────────────────────────────────────────────
+
 
 def _fill_all_js(driver, questions: list, answers: dict) -> list:
     js = """
@@ -190,23 +315,22 @@ def _fill_all_js(driver, questions: list, answers: dict) -> list:
                     }
                     case 'choice': {
                         const items = [...block.querySelectorAll('[role="radio"]')];
-                    
+
                         if (items.length === 0) {
                             results.push({q: q.question, status: 'no_options'});
                             break;
                         }
-                    
+
                         const normalize = s => (s || '')
                             .normalize('NFD')
-                            .replace(/[\\u0300-\\u036f]/g, '')
+                            .replace(/[\u0300-\u036f]/g, '')
                             .trim()
                             .toLowerCase()
-                            .replace(/\\s+/g, ' ');
-                    
+                            .replace(/\s+/g, ' ');
+
                         const answerText = normalize(answer);
-                    
                         let selected = false;
-                    
+
                         for (const item of items) {
                             const label = normalize(
                                 item.getAttribute('aria-label') ||
@@ -214,19 +338,19 @@ def _fill_all_js(driver, questions: list, answers: dict) -> list:
                                 item.textContent ||
                                 item.parentElement?.innerText
                             );
-                    
+
                             if (label && label === answerText) {
                                 item.click();
                                 selected = true;
                                 break;
                             }
                         }
-                    
+
                         results.push({
                             q: q.question,
                             status: selected ? 'ok' : 'no_matching_option'
                         });
-                    
+
                         break;
                     }
                     case 'linear_scale': {
@@ -234,30 +358,29 @@ def _fill_all_js(driver, questions: list, answers: dict) -> list:
                         if (items.length === 0) items = block.querySelectorAll('input[type="radio"]');
                         if (items.length === 0) { results.push({q: q.question, status: 'no_options'}); break; }
 
-                        if (q.type === 'linear_scale') {
-                            const m = answer.match(/\\d+/);
-                            const target = m ? parseInt(m[0]) : 1;
-                            let done = false;
-                            for (const item of items) {
-                                const t = (item.textContent || '').trim();
-                                if (t === String(target)) { item.click(); done = true; break; }
+                        const answerText = String(answer).trim();
+                        const target = /\d+/.test(answerText) ? parseInt(answerText.match(/\d+/)[0], 10) : null;
+                        let found = false;
+
+                        for (const item of items) {
+                            const label = ((item.getAttribute('aria-label') || item.textContent || '').trim()).toLowerCase();
+                            if (target !== null && label.includes(String(target))) {
+                                item.click();
+                                found = true;
+                                break;
                             }
-                            if (!done && target >= 1 && target <= items.length) {
-                                items[target - 1].click();
-                            } else if (!done && items.length > 0) {
-                                items[0].click();
+                            if (answerText && label.includes(answerText.toLowerCase())) {
+                                item.click();
+                                found = true;
+                                break;
                             }
-                        } else {
-                            const a = answer.toLowerCase().trim();
-                            let done = false;
-                            for (const item of items) {
-                                const t = (item.textContent || '').trim().toLowerCase();
-                                if (t === a || t.includes(a) || a.includes(t)) {
-                                    item.click(); done = true; break;
-                                }
-                            }
-                            if (!done && items.length > 0) { items[0].click(); }
                         }
+
+                        if (!found) {
+                            results.push({q: q.question, status: 'no_matching_option'});
+                            break;
+                        }
+
                         results.push({q: q.question, status: 'ok'});
                         break;
                     }
@@ -267,19 +390,27 @@ def _fill_all_js(driver, questions: list, answers: dict) -> list:
                         if (items.length === 0) items = block.querySelectorAll('label');
                         if (items.length === 0) { results.push({q: q.question, status: 'no_options'}); break; }
 
-                        const ansList = answer.split(',').map(a => a.trim().toLowerCase());
+                        const ansList = Array.isArray(answer) ? answer : String(answer).split(',').map(a => a.trim().toLowerCase());
                         let matched = 0;
+                        let anyMatched = false;
+
                         for (const item of items) {
                             const t = (item.textContent || '').trim().toLowerCase();
                             for (const a of ansList) {
                                 if (t === a || t.includes(a) || a.includes(t)) {
                                     item.click();
                                     matched++;
+                                    anyMatched = true;
                                     break;
                                 }
                             }
                         }
-                        if (matched === 0 && items.length > 0) { items[0].click(); }
+
+                        if (!anyMatched || matched !== ansList.length) {
+                            results.push({q: q.question, status: 'no_matching_option'});
+                            break;
+                        }
+
                         results.push({q: q.question, status: 'ok'});
                         break;
                     }
@@ -301,7 +432,8 @@ def _fill_all_js(driver, questions: list, answers: dict) -> list:
     return driver.execute_script(js, questions, answers)
 
 
-# ─── FILL (dropdown, two-step) ─────────────────────────────────────────────────
+# ─── FILL (dropdown, two-step) ─────────────────────────────────────────
+
 
 def _fill_dropdown(driver, block_index: int, answer: str, options: list) -> str:
     # Step 1: Open the dropdown
@@ -322,7 +454,6 @@ def _fill_dropdown(driver, block_index: int, answer: str, options: list) -> str:
     if open_result != 'opened':
         return open_result
 
-    # Step 2: Wait for options, then click the matching one
     try:
         WebDriverWait(driver, 5).until(
             lambda d: len(d.find_elements(By.CSS_SELECTOR, '[role="option"]')) > 0
@@ -331,35 +462,36 @@ def _fill_dropdown(driver, block_index: int, answer: str, options: list) -> str:
         return "options_never_appeared"
 
     opts = driver.find_elements(By.CSS_SELECTOR, '[role="option"]')
-    answer_lower = answer.lower().strip()
+    if not opts:
+        return "no_options"
 
-    # Exact match
+    answer_lower = str(answer).strip().lower()
+
+    # exact + contains match only; do not default to first option
     for opt in opts:
-        if opt.text.strip().lower() == answer_lower:
-            opt.click()
+        text = opt.text.strip().lower()
+        if text == answer_lower:
+            opt.click();
             return "ok_exact"
 
-    # Contains match
     for opt in opts:
-        t = opt.text.strip().lower()
-        if answer_lower in t or t in answer_lower:
-            opt.click()
+        text = opt.text.strip().lower()
+        if answer_lower in text or text in answer_lower:
+            opt.click();
             return "ok_contains"
 
-    # Index-based fallback
     for i, o in enumerate(options):
-        if o.lower().strip() == answer_lower:
+        if str(o).strip().lower() == answer_lower:
             if i < len(opts):
                 opts[i].click()
-            return f"ok_index_{i}"
+                return f"ok_index_{i}"
+            return "no_matching_option"
 
-    if opts:
-        opts[0].click()
-        return "fallback_first"
-    return "no_options"
+    return "no_matching_option"
 
 
-# ─── SUBMIT ────────────────────────────────────────────────────────────────────
+# ─── SUBMIT ─────────────────────────────────────────────────────────────
+
 
 def _click_submit(driver):
     driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
@@ -381,7 +513,8 @@ def _click_submit(driver):
     return submitted
 
 
-# ─── MAIN ──────────────────────────────────────────────────────────────────────
+# ─── MAIN ──────────────────────────────────────────────────────────────
+
 
 def fill_google_form_with_llm(url: str) -> dict:
     driver = webdriver.Chrome()
