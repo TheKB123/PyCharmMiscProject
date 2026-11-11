@@ -43,12 +43,105 @@ def debug_question(driver, index):
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
+def _normalize_answer_for_submission(answer, q_type: str) -> str | list:
+    """Coerce LLM output to the shape the submitter expects."""
+    # If LLM returned a list for a single-select question, take first element
+    if isinstance(answer, list):
+        if q_type in ("choice", "dropdown", "linear_scale"):
+            return answer[0].strip() if answer else ""
+        elif q_type == "multiple_choice":
+            return [a.strip() for a in answer if a.strip()]
+        else:
+            return " ".join(answer)
+
+    # If LLM returned a string for a multi-select question, wrap it
+    if isinstance(answer, str) and q_type == "multiple_choice":
+        # Handle "A, B" or "A and B"
+        parts = re.split(r",|\band\b", answer)
+        return [p.strip() for p in parts if p.strip()]
+
+    return answer
+
+
 def _normalize_text(value) -> str:
     if value is None:
         return ""
     text = unicodedata.normalize("NFD", str(value))
     text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
     return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def _find_question_block(driver, question: str, all_blocks):
+    """Find the block element for a given question by matching heading text."""
+    for block in all_blocks:
+        heading = block.find_element(By.CSS_SELECTOR, '[role="heading"]')
+        if question in heading.text:
+            return block
+    return None
+
+
+def click_radio_or_select(driver, block, answer: str):
+    """Click the radio button or select the dropdown option matching answer."""
+    # Try radio buttons first
+    radios = block.find_elements(By.CSS_SELECTOR, '[role="radio"]')
+    for radio in radios:
+        label = radio.get_attribute("aria-label") or ""
+        if _normalize_text(label) == _normalize_text(answer):
+            radio.click()
+            return
+
+    # Try select/dropdown
+    select = block.find_elements(By.CSS_SELECTOR, "select")
+    if select:
+        from selenium.webdriver.support.ui import Select
+        sel = Select(select[0])
+        sel.select_by_visible_text(answer)
+        return
+
+    # Fallback: click by data-value attribute
+    for el in block.find_elements(By.CSS_SELECTOR, '[data-value]'):
+        if _normalize_text(el.get_attribute("data-value")) == _normalize_text(answer):
+            el.click()
+            return
+
+    raise ValueError(f"Option '{answer}' not found in question block")
+
+
+def click_checkbox(driver, block, answer: str):
+    """Click the checkbox matching answer."""
+    checkboxes = block.find_elements(By.CSS_SELECTOR, '[role="checkbox"]')
+    for cb in checkboxes:
+        label = cb.get_attribute("aria-label") or ""
+        if _normalize_text(label) == _normalize_text(answer):
+            cb.click()
+            return
+
+    # Fallback: data-value
+    for el in block.find_elements(By.CSS_SELECTOR, '[data-value]'):
+        if _normalize_text(el.get_attribute("data-value")) == _normalize_text(answer):
+            el.click()
+            return
+
+    raise ValueError(f"Checkbox option '{answer}' not found")
+
+
+def type_text(driver, block, answer: str):
+    """Type answer into a text input or textarea."""
+    # Try textarea first (paragraph)
+    textareas = block.find_elements(By.CSS_SELECTOR, "textarea")
+    if textareas:
+        textareas[0].clear()
+        textareas[0].send_keys(answer)
+        return
+
+    # Try text input (short answer)
+    inputs = block.find_elements(By.CSS_SELECTOR, "input[type='text'], input:not([type])")
+    if inputs:
+        inputs[0].clear()
+        inputs[0].send_keys(answer)
+        return
+
+    raise ValueError(f"No text input found in question block")
 
 
 def _parse_multiple_choice_answer(value):
@@ -191,7 +284,7 @@ def _call_llm(questions: list) -> dict:
         "Rules:\n"
         "- If an option list is provided, use only exact values from that list.\n"
         "- Do NOT invent, paraphrase, or select a similar-but-different option.\n"
-        "- For multiple-choice questions, return a JSON array of exact option strings.\n"
+        "- For multiple-choice questions, return a JSON array of exact option strings. Select only the options that genuinely apply. Do NOT select all options. Typically 1-3 selections are expected.\n"
         "- For single-choice questions, return exactly one exact option string.\n"
         "- For text questions, write a natural human-like realistic and short answer.\n\n"
         + "\n".join(q_lines)
@@ -436,16 +529,23 @@ def _fill_all_js(driver, questions: list, answers: dict) -> list:
 
 
 def _fill_dropdown(driver, block_index: int, answer: str, options: list) -> str:
-    # Step 1: Open the dropdown
-    open_result = driver.execute_script("""
+    # Step 1: Open the dropdown by clicking the trigger
+    open_result = driver.execute_script(r"""
         return (() => {
             const blocks = document.querySelectorAll('div[jsmodel="CP1oW"]');
             const block = blocks[arguments[0]];
             if (!block) return 'no_block';
             block.scrollIntoView({block: 'center'});
-            let trigger = block.querySelector('[role="listbox"]');
-            if (!trigger) trigger = block.querySelector('div[tabindex="0"]');
+
+            // The trigger is the div with role="option" inside the block
+            // (it has isPlaceholder class when nothing is selected yet)
+            let trigger = block.querySelector('div[role="option"]');
+            if (!trigger) {
+                // Fallback: the option list container
+                trigger = block.querySelector('.quantumWizMenuPaperselectOptionList');
+            }
             if (!trigger) return 'no_trigger';
+
             trigger.click();
             return 'opened';
         })();
@@ -454,38 +554,62 @@ def _fill_dropdown(driver, block_index: int, answer: str, options: list) -> str:
     if open_result != 'opened':
         return open_result
 
+    # Step 2: Wait for the POPUP to appear (it renders OUTSIDE the block, in a portal)
     try:
         WebDriverWait(driver, 5).until(
-            lambda d: len(d.find_elements(By.CSS_SELECTOR, '[role="option"]')) > 0
+            EC.presence_of_element_located(
+                (By.CSS_SELECTOR, ".exportSelectPopup div[role='option']")
+            )
         )
     except Exception:
-        return "options_never_appeared"
+        # Fallback: wait for any listbox to appear
+        try:
+            WebDriverWait(driver, 5).until(
+                EC.presence_of_element_located(
+                    (By.CSS_SELECTOR, "[role='listbox'] [role='option']")
+                )
+            )
+        except Exception:
+            return "options_never_appeared"
 
-    opts = driver.find_elements(By.CSS_SELECTOR, '[role="option"]')
+    # Step 3: Find options INSIDE the popup (not the trigger)
+    # The popup has class "exportSelectPopup" and options have data-value
+    opts = driver.find_elements(By.CSS_SELECTOR, ".exportSelectPopup div[role='option']")
+    if not opts:
+        # Fallback: options inside a listbox
+        opts = driver.find_elements(By.CSS_SELECTOR, "[role='listbox'] div[role='option']")
     if not opts:
         return "no_options"
 
     answer_lower = str(answer).strip().lower()
 
-    # exact + contains match only; do not default to first option
+    # Match by data-value attribute (most reliable)
     for opt in opts:
-        text = opt.text.strip().lower()
+        dv = (opt.get_attribute("data-value") or "").strip().lower()
+        if dv == answer_lower:
+            opt.click()
+            return "ok_datavalue"
+
+    # Match by visible text (text is in a child <span>)
+    for opt in opts:
+        text = (opt.text or "").strip().lower()
         if text == answer_lower:
-            opt.click();
+            opt.click()
             return "ok_exact"
 
+    # Partial match
     for opt in opts:
-        text = opt.text.strip().lower()
+        text = (opt.text or "").strip().lower()
         if answer_lower in text or text in answer_lower:
-            opt.click();
+            opt.click()
             return "ok_contains"
 
+    # Index fallback
     for i, o in enumerate(options):
         if str(o).strip().lower() == answer_lower:
             if i < len(opts):
                 opts[i].click()
                 return f"ok_index_{i}"
-            return "no_matching_option"
 
     return "no_matching_option"
 
@@ -523,7 +647,9 @@ def fill_google_form_with_llm(url: str) -> dict:
         time.sleep(3)
 
         WebDriverWait(driver, 10).until(
-            EC.presence_of_element_located((By.CSS_SELECTOR, "[role='radio'], input[type='text'], textarea"))
+            EC.presence_of_element_located(
+                (By.CSS_SELECTOR, "[role='radio'], [role='checkbox'], input[type='text'], textarea, select")
+            )
         )
         time.sleep(1)
 
@@ -544,10 +670,30 @@ def fill_google_form_with_llm(url: str) -> dict:
         # 2. LLM
         print("\nCalling LLM...")
         answers = _call_llm(questions)
-        for q, a in answers.items():
-            print(f"  {q[:50]}: {a}")
+        # Get all question blocks once
+        # Get blocks once, right before filling
+        blocks = driver.find_elements(By.CSS_SELECTOR, 'div[jsmodel="CP1oW"]')
+        print(f"Found {len(blocks)} blocks")  # should match question count
 
-        # 3. Fill non-dropdowns
+        for i, q in enumerate(questions):
+            raw_answer = answers[q["question"]]
+            answer = _normalize_answer_for_submission(raw_answer, q["type"])
+
+            if i >= len(blocks):
+                print(f"⚠ No block at index {i} for: {q['question'][:40]}")
+                continue
+
+            block = blocks[i]
+
+            if q["type"] in ("choice", "dropdown", "linear_scale"):
+                click_radio_or_select(driver, block, answer)
+            elif q["type"] == "multiple_choice":
+                for opt in answer:
+                    click_checkbox(driver, block, opt)
+            elif q["type"] in ("paragraph", "short_answer"):
+                type_text(driver, block, answer)
+
+                # 3. Fill non-dropdowns
         print("\nFilling form...")
         time.sleep(0.5)
         results = _fill_all_js(driver, questions, answers)
@@ -585,7 +731,7 @@ def fill_google_form_with_llm(url: str) -> dict:
             print(f"✅ Submitted! {success}")
         else:
             print("⚠ May not have submitted. Screenshot saved.")
-            driver.save_screenshot("form_result.png")
+            #driver.save_screenshot("form_result.png")
 
         return answers
     finally:
