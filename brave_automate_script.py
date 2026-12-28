@@ -19,6 +19,7 @@ DOMAINS = [
     "kilonova.ro",
     "codeforces.com",
     "leetcode.com",
+    "neetcode.com",
     "algolymp.com",
     "hackerrank.com"
 ]
